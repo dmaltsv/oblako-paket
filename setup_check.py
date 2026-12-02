@@ -25,6 +25,13 @@
     сервер          живой ответ по ключу: адрес, ключ, права и состав разом
     версия формата  сервер и пакет говорят на одном числе
 
+ЛЁГКАЯ УСТАНОВКА «ТОЛЬКО ПОСТАНОВКА» (#724). Ключ постановщика открывает лишь
+двери задач, и выгрузку сервер ему не даёт — отказом с кодом `tasks_only`. По
+этому коду проверка и узнаёт лёгкую установку: связь подтверждает дверь «кому
+можно поставить», а Deepgram, Zoom и состав отдела не спрашиваются — разбирать
+планёрки такой машине незачем. Признак берётся у сервера, а не из `.env`:
+ключ сам знает, чей он, и записанное руками разошлось бы с ним молча.
+
 ЗАПРОС К СЕРВЕРУ — НАСТОЯЩИЙ, И ЭТО СУТЬ. Проверять ключ «на вид» бессмысленно:
 отозванный ключ выглядит ровно как живой. Одна выгрузка отвечает сразу на
 четыре вопроса — тот ли адрес, принят ли ключ, есть ли у человека люди и не
@@ -586,24 +593,34 @@ def _check_zoom_audio(report: Report, fresh: dict) -> None:
                "сам.md», шаг 0)")
 
 
-def check_server(report: Report, access: dict) -> None:
-    """Живой вызов сервера: адрес, ключ, права и версия формата — одним махом."""
+TASKS_ONLY = "tasks_only"
+"""Код отказа сервера ключу постановщика у закрытой двери (`core.KeyDoorClosed`)."""
+
+
+def check_server(report: Report, access: dict) -> bool:
+    """Живой вызов сервера: адрес, ключ, права и версия формата — одним махом.
+
+    Возвращает True, если ключ — постановщика (лёгкая установка, см. шапку).
+    """
     if "url" not in access or "key" not in access:
         report.bad("Связь с сервером", "нечем: нет адреса или ключа",
                    "заполни .env и запусти проверку снова")
-        return
+        return False
     try:
         snapshot = client.call("GET", "/api/pc/export-tasks",
                                url=access["url"], key=access["key"],
                                timeout=client.TIMEOUT_READ_SEC)
     except client.Refused as refusal:
+        if refusal.code == TASKS_ONLY:
+            check_tasker_server(report, access)
+            return True
         report.bad("Связь с сервером", refusal.message,
                    "чаще всего ключ отозван — выпусти новый кнопкой «Ключ доступа» "
                    "в настройках Mini App")
-        return
+        return False
     except client.ClientError as broken:     # сеть, TLS, чужой ответ, битый ключ
         report.bad("Связь с сервером", broken.message, "проверь связь и OBLAKO_BASE_URL")
-        return
+        return False
 
     # Шапка снимка словами — та же, что печатает выгрузка перед планёркой:
     # человек сверяет по ней «мой ли это человек» одним и тем же текстом.
@@ -619,8 +636,22 @@ def check_server(report: Report, access: dict) -> None:
         client.check_export(snapshot)
     except client.ClientError as mismatch:
         report.bad("Версия формата", mismatch.message)
-        return
+        return False
     report.ok("Версия формата", f"v{client.PACKAGE_FORMAT_VERSION} — сервер и пакет сходятся")
+    return False
+
+
+def check_tasker_server(report: Report, access: dict) -> None:
+    """Связь по ключу постановщика — дверью «кому можно поставить»."""
+    try:
+        answer = client.call("GET", "/api/pc/assignees", url=access["url"],
+                             key=access["key"], timeout=client.TIMEOUT_READ_SEC)
+    except client.ClientError as broken:
+        report.bad("Связь с сервером", broken.message, "проверь связь и OBLAKO_BASE_URL")
+        return
+    people = answer.get("people") or []
+    report.ok("Связь с сервером", f"ключ постановщика — только постановка задач; "
+                                  f"поставить можно {len(people)} людям")
 
 
 # ---------------------------------------------------------------------------
@@ -644,12 +675,19 @@ def main(argv=None) -> int:
         check_recording(report, env)
         check_library(report, env, args.offline)
         check_automaton(report, env)
+        light = False
         if args.offline:
             print("  [—]    Сеть не проверялась (--offline)")
         else:
-            check_deepgram(report, env)
-            check_zoom_transcript(report, env)
-            check_server(report, access)
+            # Сервер — первым из сетевых: его ответ говорит, лёгкая ли установка,
+            # а лёгкой Deepgram и Zoom не нужны (#724).
+            light = check_server(report, access)
+            if light:
+                report.skip("Deepgram и Zoom", "не нужны: установка только для "
+                                               "постановки задач")
+            else:
+                check_deepgram(report, env)
+                check_zoom_transcript(report, env)
     except Exception:                       # трассировка — только очищенная от ключа
         return client.crash(key)
 
@@ -657,6 +695,9 @@ def main(argv=None) -> int:
     if report.failed:
         print(f"\nНе готово: {good} из {report.total}. Почини отмеченное и запусти "
               f"проверку снова: python setup_check.py")
+    elif light:
+        print(f"\nГотово: {good} из {good}. Можно работать — скажи агенту, например, "
+              f"«поставь Анне сверку кассы до пятницы».")
     else:
         print(f"\nГотово: {good} из {good}. Можно работать — скажи агенту "
               f"«разбери планёрку».")

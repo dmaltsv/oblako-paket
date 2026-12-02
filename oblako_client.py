@@ -256,10 +256,13 @@ class Refused(ClientError):
 
     def __init__(self, message: str, details: Optional[list] = None,
                  status: Optional[int] = None, field: Optional[str] = None,
-                 reason: str = ""):
+                 reason: str = "", code: str = ""):
         super().__init__(message, details)
         self.status = status
         self.field = field
+        # Код отказа сервера (`error` тела) — признак, а не слова: по `tasks_only`
+        # проверка установки узнаёт ключ постановщика (#724).
+        self.code = code
         # Слова сервера как есть, без нашей рамки, — у отказа прав (401/403) и у
         # общего отказа (`_refusal`): у предела тела их нет. Дверь задач (#679)
         # показывает их человеку дословно — у неё 403 чаще отказ ядра («поручение
@@ -1054,7 +1057,7 @@ def _refusal(refusal: urllib.error.HTTPError) -> ClientError:
         return Refused(
             f"Сервер не принял запрос (HTTP {refusal.code}): {message}. "
             f"Проверь {KEY_ENV} в .env и отдел, который называешь.",
-            status=refusal.code, reason=said,
+            status=refusal.code, reason=said, code=str(body.get("error") or ""),
         )
     if refusal.code == 413:
         # Наш предел мог отстать от серверного: пакет живёт своим репозиторием.
