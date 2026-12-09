@@ -6,6 +6,10 @@
 шагов зависел от того, что агент вспомнил. Здесь порядок задан кодом. За агентом
 остаётся ровно одно — ИЗВЛЕЧЬ ЗАДАЧИ ИЗ РАЗГОВОРА; всё остальное вызывается.
 
+ПРАВИЛА ШАГА НАЗЫВАЕТ `status` (#725): инструкция разбора лежит по шагам в
+`Скиллы/razbor/`, и какой её файл нужен сейчас, скрипт печатает вместе со
+следующим шагом (`step_rules`), а отказ отправки — вместе с отказом (`main`).
+
 СОСТОЯНИЕ ЖИВЁТ В ФАЙЛАХ ПАПКИ РАЗБОРА, А НЕ В ПАМЯТИ СЕССИИ. Отсюда «повторный
 запуск не переделывает уже сделанное»: `status` смотрит на файлы и называет
 следующий шаг, а каждая команда сама пропускает свою работу, если её результат
@@ -233,6 +237,51 @@ ITEM_REFUSED = ("Сервер не принял черновик: пункт н�
 #       копия заменена свежей. Наложить правку человека заново и показать превью.
 EXIT_DRAFT_CHANGED = 7
 EXIT_REAPPLY = 8
+
+# ПРАВИЛА РАЗБОРА ЛЕЖАТ ПО ШАГАМ, И ФАЙЛ ШАГА НАЗЫВАЕТ `status` (#725). Раньше
+# инструкция разбора была одним файлом в 43 тыс. знаков, и читал его целиком
+# каждый разбор — вместе с расшифровкой общего микрофона, отделом без группового
+# чата и первыми тремя разборами, которых у него не случится. Теперь вход
+# (`Скиллы/razbor.md`) короткий, а правила шага лежат рядом, в `Скиллы/razbor/`.
+#
+# КАКОЙ ФАЙЛ НУЖЕН СЕЙЧАС, РЕШАЕТ СКРИПТ, А НЕ МОДЕЛЬ: он и так знает шаг, знает,
+# лежит ли черновик на сервере и должен ли транскрипт Библиотеке. Редкое правило
+# оказывается перед моделью в минуту, когда оно нужно, — и возвращается туда же
+# после сжатия разговора в окне, которое живёт несколько дней: `status` зовут
+# после каждого шага. Держись это фразой входа «в таком-то случае прочитай
+# такой-то файл», случай узнавала бы модель — на глаз.
+#
+# В папке команд (`Скиллы/`) каждый `*.md` — команда агенту (`install_skills`),
+# поэтому правила лежат на уровень глубже: командами они не становятся.
+RULES_DIR = SCRIPT.parent / "Скиллы" / "razbor"
+RULES_START = "начало.md"                # шаги 1–3 на компьютере: встреча, текст, выгрузка
+RULES_RECORDING = "запись.md"            # запись и расшифровка — если готового текста нет
+RULES_EXTRACT = "извлечение.md"          # шаг 4: что считать задачей и форма черновика
+RULES_SHOW = "показ-и-отправка.md"       # шаги 5–7: превью, показ, слово, отправка
+RULES_SERVER_DRAFT = "черновик-на-сервере.md"   # одна запись с экраном: коды 7 и 8
+RULES_REFUSED = "отправка-не-прошла.md"  # `send` вернул 1 или 2
+RULES_LIBRARY = "библиотека.md"          # шаг 8: свой транскрипт — в Библиотеку
+RULES_FIRST = "первые-разборы.md"        # режим объяснения
+RULE_FILES = (RULES_START, RULES_RECORDING, RULES_EXTRACT, RULES_SHOW, RULES_SERVER_DRAFT,
+              RULES_REFUSED, RULES_LIBRARY, RULES_FIRST)
+# Шаг (`next_step`) → правила, которые он читает всегда. Условные — черновик на
+# сервере, Библиотека, режим объяснения — добавляет `step_rules` по состоянию.
+STEP_RULES = {
+    "choose": (RULES_START,),
+    "recording": (RULES_RECORDING,),
+    "transcribe": (RULES_RECORDING,),
+    "tasks": (RULES_START,),
+    "extract": (RULES_EXTRACT,),
+    "confirm": (RULES_SHOW,),
+    "no_tasks": (RULES_SHOW,),
+    "send": (RULES_SHOW,),
+    "publish": (RULES_SHOW,),
+    "library": (RULES_LIBRARY,),
+    "done": (),
+}
+# Сколько применённых разборов человек считается новичком: меньше — `status`
+# называет режим объяснения (`first_reviews`).
+EXPLAIN_REVIEWS = 3
 
 # Имена подтверждённого пакета и самого подтверждения знает `oblako_client`:
 # гейт «отправляй» стоит и у прямого клиента, а имя файла — половина этого гейта.
@@ -856,16 +905,81 @@ def review_without_team(review: Path) -> bool:
     return bool(record) and "team" in record and record["team"] is None
 
 
+# Коды расписки, при которых пакет ПРИМЕНЁН: задачи в списках, чем бы ни кончилась
+# публикация итога.
+APPLIED_CODES = (client.EXIT_OK, client.EXIT_PUBLISH_INCOMPLETE, client.EXIT_NO_PUBLISH)
+
+
 def sent_package(review: Path) -> bool:
     """Лежащий пакет применён сервером — по расписке ЭТОГО пакета."""
     receipt = read_json(review / RECEIPT)
     package = review / PACKAGE
-    applied = bool(receipt) and receipt.get("exit_code") in (client.EXIT_OK,
-                                                            client.EXIT_PUBLISH_INCOMPLETE,
-                                                            client.EXIT_NO_PUBLISH)
+    applied = bool(receipt) and receipt.get("exit_code") in APPLIED_CODES
     if applied and package.is_file() and receipt.get("package") != digest(package):
         applied = False                      # пакет переписали — расписка не про него
     return applied
+
+
+def first_reviews(review: Path) -> bool:
+    """Человек делает разбор впервые или почти впервые — режим объяснения (#725).
+
+    Считаются ДРУГИЕ папки разборов с распиской о применённом пакете: меньше
+    `EXPLAIN_REVIEWS` — новичок. Раньше признак считала модель по фразе
+    инструкции («посчитай папки, где лежит „Ответ сервера.json“») — и считала
+    неверно: расписка пишется и при отказе сервера, так что три неудачные
+    попытки выводили человека из новичков, не сдав ни одного разбора.
+
+    В облаке режима объяснения нет: диск окна пуст при каждом запуске, и счёт
+    там всегда ноль, — а объяснять шаги, которые за человека сделал автомат,
+    незачем. Нет и после применения этого разбора: объяснять уже нечего.
+    """
+    if strazh.in_cloud() or sent_package(review):
+        return False
+    try:
+        folders = [one for one in (repo_root() / REVIEWS_DIR).iterdir() if one.is_dir()]
+    except OSError:
+        return True                          # папки разборов ещё нет — первый разбор
+    here = review.resolve()
+    applied = sum(1 for one in folders if one.resolve() != here
+                  and (read_json(one / RECEIPT) or {}).get("exit_code") in APPLIED_CODES)
+    return applied < EXPLAIN_REVIEWS
+
+
+def owes_transcript(st: dict) -> bool:
+    """Текст расшифрован здесь, а в Библиотеке его ещё нет (Р3) — туда он и должен.
+
+    Взятый ИЗ Библиотеки текст класть некуда, без подключённой Библиотеки — тоже.
+    """
+    return bool(st["library"] and st["transcript_here"] and not st["transcript_in_library"])
+
+
+def step_rules(st: dict, key: str) -> list:
+    """Файлы правил шага ``key`` — полными путями, в порядке чтения (#725).
+
+    К правилам шага (`STEP_RULES`) добавляется то, что зависит от состояния:
+
+    * режим объяснения (`first_reviews`) — первым, пока разбор не закончен:
+      он меняет то, как человеку говорят про каждый шаг;
+    * черновик на сервере — у показа и отправки: и тот, что одна запись с
+      экраном (`shared_draft`), и чужой, взятый с сервера без цитат;
+    * Библиотека — когда разбор кончается, а свой транскрипт в ней не лежит:
+      у планёрки это отдельный шаг, у встречи 1:1 — вопрос организатору на
+      последнем шаге, и правила нужны в ту же минуту.
+    """
+    names = list(STEP_RULES.get(key, ()))
+    if key in ("confirm", "no_tasks", "send") and (st.get("draft_shared")
+                                                  or st.get("draft_from_server")):
+        names.append(RULES_SERVER_DRAFT)
+    if key in ("no_tasks", "done") and owes_transcript(st):
+        names.append(RULES_LIBRARY)
+    if st.get("explain") and key != "done":
+        names.insert(0, RULES_FIRST)
+    return [str(RULES_DIR / name) for name in names]
+
+
+def missing_rules() -> list:
+    """Файлы правил, которых нет на диске, — пакет неполон (`setup_check`)."""
+    return [name for name in RULE_FILES if not (RULES_DIR / name).is_file()]
 
 
 def state(review: Path, env: dict, when: date) -> dict:
@@ -936,6 +1050,11 @@ def state(review: Path, env: dict, when: date) -> dict:
         "draft_with_quotes": (review / DRAFT).is_file()
         and bool((server_copy(review) or {}).get("from_server"))
         and bool((server_copy(review) or {}).get("author")),
+        # Черновик — одна запись с экраном разбора (`shared_draft`): у показа и
+        # отправки тогда свои правила, и их файл называет `step_rules` (#725).
+        "draft_shared": shared_draft(review),
+        # Первые разборы человека — режим объяснения (`first_reviews`, #725).
+        "explain": first_reviews(review),
         "package": confirmed_package(review),
         "sent": applied,
         "published": applied and receipt.get("exit_code") == client.EXIT_OK,
@@ -1047,7 +1166,7 @@ def finish_step(st: dict, finished: str) -> tuple:
     # Транскрипт, сделанный здесь, — в Библиотеку (Р3). Планёрка отдела и совет
     # — всегда, это шаг разбора; 1:1 и разовая — по решению организатора (Р16),
     # и разбор без этого закончен. Взятый ИЗ Библиотеки текст класть некуда.
-    if st["library"] and st["transcript_here"] and not st["transcript_in_library"]:
+    if owes_transcript(st):
         # Репозиторий и отдел берутся ИЗ МЕСТА, а не оставляются агенту угадывать
         # (#480): место посчитано тем же правилом, что у автомата, и подсказка
         # обязана называть его же.
@@ -1456,6 +1575,9 @@ def cmd_status(args, env: dict) -> int:
     key, what = next_step(st)
     st["next"] = key
     st["next_hint"] = what
+    # Правила шага — файлами (#725): инструкция разбора читается по шагам, и
+    # какой файл нужен сейчас, называет скрипт (`step_rules`).
+    st["rules"] = step_rules(st, key)
     st["server_draft"] = restored
     if args.json:
         print(json.dumps(st, ensure_ascii=False, indent=2))
@@ -1493,6 +1615,13 @@ def cmd_status(args, env: dict) -> int:
         print(f"  {done[st['transcript_in_library']]} транскрипт в Библиотеке"
               f"{'' if st['transcript_in_library'] else '  свой, ещё не положен'}")
     print(f"\nДальше: {what}")
+    if st["explain"]:
+        print(f"Режим объяснения: применённых разборов на этом компьютере меньше "
+              f"{EXPLAIN_REVIEWS} — человек делает это впервые или почти впервые.")
+    if st["rules"]:
+        print("Правила шага — прочитай до него, если в этом разговоре ещё не читал:")
+        for path in st["rules"]:
+            print(f"  {path}")
     return client.EXIT_OK
 
 
@@ -2284,7 +2413,7 @@ def cmd_send(args, env: dict) -> int:
                 "Пакет разошёлся со снимком — сервер отвергнет его целиком:\n  · "
                 + "\n  · ".join(problems),
                 ["поправь черновик, покажи превью и подтверди заново",
-                 "устарел снимок — сделай выгрузку: meeting.py tasks"])
+                 "устарел снимок — сделай выгрузку заново: meeting.py tasks --force"])
 
     # Без отдела (#522) едет признак на месте отдела: публиковать некуда вовсе.
     argv = ["--package", str(package)] + (["--no-team"] if team is None
@@ -2507,11 +2636,20 @@ def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     env = client.settings(SCRIPT)
     try:
-        return COMMANDS[args.command](args, env)
+        code = COMMANDS[args.command](args, env)
     except client.ClientError as error:
-        return client.fail(error, env.get(client.KEY_ENV))
+        code = client.fail(error, env.get(client.KEY_ENV))
     except Exception:                         # трассировка — только очищенная от ключа
         return client.crash(env.get(client.KEY_ENV))
+    # ОТКАЗ ОТПРАВКИ НАЗЫВАЕТ СВОЙ ФАЙЛ ПРАВИЛ (#725). Отдел без группового чата,
+    # повтор задачи у коллеги, рассинхрон со снимком случаются редко, и в правилах
+    # обычного пути их нет; а решение там не за моделью — часть отказов решает
+    # только человек, и ответить он должен одним сообщением со словом. Поэтому
+    # файл называется здесь, в минуту отказа, а не фразой «если не прошло…».
+    if args.command == "send" and code in (client.EXIT_USAGE, client.EXIT_REFUSED):
+        print(f"Отправка не прошла. Что делать с этим отказом — прочитай, прежде чем чинить "
+              f"пакет или спрашивать человека: {RULES_DIR / RULES_REFUSED}", file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":
